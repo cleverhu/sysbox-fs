@@ -58,6 +58,9 @@ func (mp *memParserIOvec) ReadSyscallBytesArgs(pid uint32, elems []memParserData
 	var result []string
 
 	for _, e := range elems {
+		if err := checkSyscallBytesArgSize(e.size); err != nil {
+			return nil, err
+		}
 		if e.size > 0 {
 			dataBuf := make([]byte, e.size)
 
