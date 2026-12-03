@@ -98,6 +98,9 @@ func (mp *memParserProcfs) ReadSyscallBytesArgs(pid uint32, elems []memParserDat
 	reader := bufio.NewReader(f)
 
 	for i, e := range elems {
+			if err := checkSyscallBytesArgSize(e.size); err != nil {
+					return nil, err
+			}
 			if e.addr == 0 {
 					result[i] = string([]byte{})
 			} else {

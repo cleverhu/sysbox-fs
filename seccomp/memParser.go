@@ -16,6 +16,8 @@
 
 package seccomp
 
+import "fmt"
+
 // memParser interface defines the set of operations required to interact
 // with seccomp-tracee processes to extract/inject state from/into their
 // address-spaces.
@@ -26,7 +28,20 @@ type memParser interface {
 }
 
 type memParserDataElem struct {
-	addr uint64   // mem address in tracee's address space
-	size int      // size of the data element to read / write
-	data []byte   // data to write to tracee's address space
+	addr uint64 // mem address in tracee's address space
+	size int    // size of the data element to read / write
+	data []byte // data to write to tracee's address space
+}
+
+// maxSyscallBytesArgSize caps the size of any variable-length syscall argument
+// read from a tracee's memory. These sizes come from untrusted syscall
+// arguments; handlers must apply the syscall-specific kernel limit first
+// (open_how: a page, xattr value: 64 KiB). This is the last line of defense.
+const maxSyscallBytesArgSize = 1 << 20
+
+func checkSyscallBytesArgSize(size int) error {
+	if size < 0 || size > maxSyscallBytesArgSize {
+		return fmt.Errorf("invalid syscall argument size %d (max %d)", size, maxSyscallBytesArgSize)
+	}
+	return nil
 }
