@@ -21,7 +21,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 	"syscall"
 
@@ -42,6 +44,9 @@ const seccompTracerSockAddr = "/run/sysbox/sysfs-seccomp.sock"
 // libseccomp req/resp aliases.
 type sysRequest = libseccomp.ScmpNotifReq
 type sysResponse = libseccomp.ScmpNotifResp
+
+// XATTR_SIZE_MAX (include/uapi/linux/limits.h).
+const xattrSizeMax = 65536
 
 // Slice of supported syscalls to monitor.
 var monitoredSyscalls = []string{
@@ -504,6 +509,19 @@ func (t *syscallTracer) process(
 	t.seccompNotifPidTrk.Lock(req.Pid)
 	defer t.seccompNotifPidTrk.Unlock(req.Pid)
 
+	// A bug in the handling of one (untrusted) syscall must not crash the
+	// whole sysbox-fs daemon, which breaks every sys container on the host.
+	// Fail that syscall with EINVAL instead. Go "fatal error"s (e.g., out of
+	// memory) can't be recovered; argument validation must prevent those.
+	defer func() {
+		if r := recover(); r != nil {
+			logrus.Errorf("Recovered from panic while processing syscall %d on fd %d, pid %d, cntr %s: %v\n%s",
+				req.Data.Syscall, fd, req.Pid, formatter.ContainerID{cntrID}, r, debug.Stack())
+			_ = libseccomp.NotifRespond(libseccomp.ScmpFd(fd),
+				t.createErrorResponse(req.ID, syscall.EINVAL))
+		}
+	}()
+
 	// Process the incoming syscall and obtain response for seccomp-tracee.
 	resp, err := t.processSyscall(req, fd, cntrID)
 	if err != nil {
@@ -919,6 +937,10 @@ func (t *syscallTracer) processSetxattr(
 	// Per setxattr(2):
 	// Value is a "void *", not necessarily a string (i.e., it may not be null terminated).
 	// The size of value (in bytes) is defined by the args[3] parameter.
+	// XATTR_SIZE_MAX: the kernel rejects larger values with E2BIG.
+	if req.Data.Args[3] > xattrSizeMax {
+		return t.createErrorResponse(req.ID, syscall.E2BIG), nil
+	}
 	parsedArgs, err = t.memParser.ReadSyscallBytesArgs(
 		req.Pid,
 		[]memParserDataElem{{req.Data.Args[2], int(req.Data.Args[3]), nil}},
@@ -926,7 +948,10 @@ func (t *syscallTracer) processSetxattr(
 	if err != nil {
 		return t.createErrorResponse(req.ID, syscall.EPERM), nil
 	}
-	val := parsedArgs[0]
+	var val string // size 0 (empty value) is valid for setxattr(2)
+	if len(parsedArgs) > 0 {
+		val = parsedArgs[0]
+	}
 
 	flags := int(req.Data.Args[4])
 
@@ -969,6 +994,10 @@ func (t *syscallTracer) processFsetxattr(
 	// Per setxattr(2):
 	// Value is a "void *", not necessarily a string (i.e., it may not be null terminated).
 	// The size of value (in bytes) is defined by the args[3] parameter.
+	// XATTR_SIZE_MAX: the kernel rejects larger values with E2BIG.
+	if req.Data.Args[3] > xattrSizeMax {
+		return t.createErrorResponse(req.ID, syscall.E2BIG), nil
+	}
 	parsedArgs, err = t.memParser.ReadSyscallBytesArgs(
 		req.Pid,
 		[]memParserDataElem{{req.Data.Args[2], int(req.Data.Args[3]), nil}},
@@ -976,7 +1005,10 @@ func (t *syscallTracer) processFsetxattr(
 	if err != nil {
 		return t.createErrorResponse(req.ID, syscall.EPERM), nil
 	}
-	val := parsedArgs[0]
+	var val string // size 0 (empty value) is valid for setxattr(2)
+	if len(parsedArgs) > 0 {
+		val = parsedArgs[0]
+	}
 
 	si := &setxattrSyscallInfo{
 		syscallCtx: syscallCtx{
@@ -1298,6 +1330,15 @@ func (t *syscallTracer) processOpenat2(
 
 	dirfd := int32(req.Data.Args[0])
 	howSize := int(req.Data.Args[3])
+
+	// The kernel fails a call whose open_how size is below the first version
+	// of the struct (EINVAL) or above a page (E2BIG) before it reads the
+	// struct, so let it. Reading such a size here would index an empty result
+	// (size 0) or allocate without a bound (a large size). Either one crashes
+	// sysbox-fs, and with it every container on the host.
+	if howSize < openHowSizeVer0 || howSize > os.Getpagesize() {
+		return t.createContinueResponse(req.ID), nil
+	}
 
 	// Extract "path" syscall argument.
 	parsedArgs, err := t.memParser.ReadSyscallStringArgs(
